@@ -29,3 +29,8 @@ menupopup > menu, menupopup > menuitem {
    font-family: "Anka/Coder Condensed" !important;
    font-size: 12px !important;
 }
+
+/* Hide ugly oversized sidebar header from the new FF sidebar design */
+#sidebar-panel-header {
+    display: none;
+}
