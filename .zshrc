@@ -173,14 +173,83 @@ ss() {
 
 # ffmpeg
 
-ffmpeg265() {
-  if [[ -z "$1" ]]; then echo "Usage: ffmpeg265 input [output]"; return; fi
+ffmpeg265 () {
+  if [[ -z "$1" ]]; then
+    echo "Usage: ffmpeg265 input [output] [ffmpeg flags]"
+    return 1
+  fi
+
+  local input="$1"
+  shift
 
   local destination
-  # foo.xyz -> foo.xyz-x265.mp4
-  if [[ -z "$2" ]]; then destination="${1}-x265.mp4"; fi
 
-  ffmpeg -i "$1" -c:v libx265 -pix_fmt yuv420p -preset slow -crf 22 -tag:v hvc1 "$destination"
+  # If next arg does not start with "-", treat it as output filename
+  if [[ -n "$1" && "$1" != -* ]]; then
+    destination="$1"
+    shift
+  else
+    # foo.xyz -> foo-x265.mp4
+    destination="${input:r}-x265.mp4"
+  fi
+
+  ffmpeg -i "$input" \
+    -c:v libx265 \
+    -pix_fmt yuv420p \
+    -preset slow \
+    -crf 22 \
+    -tag:v hvc1 \
+    "$@" \
+    "$destination"
+}
+
+# Smaller files for the same quality: 10-bit, slower preset, and everything
+# except data streams carried over (audio untouched, chapters, subs, metadata)
+ffmpeg265-slow () {
+  if [[ -z "$1" ]]; then
+    echo "Usage: ffmpeg265-slow input [output] [ffmpeg flags]"
+    return 1
+  fi
+
+  local input="$1"
+  shift
+
+  local destination
+
+  # If next arg does not start with "-", treat it as output filename
+  if [[ -n "$1" && "$1" != -* ]]; then
+    destination="$1"
+    shift
+  else
+    # foo.xyz -> foo-x265.mp4
+    destination="${input:r}-x265.mp4"
+  fi
+
+  # Keep audio bit-exact when MP4 can hold it, transcode only when it can't
+  local acodec=$(ffprobe -v error -select_streams a:0 \
+    -show_entries stream=codec_name -of csv=p=0 "$input")
+
+  local -a audio
+  case "$acodec" in
+    (aac|alac|mp3|ac3|eac3|opus|"") audio=(-c:a copy) ;;
+    (*) audio=(-c:a aac -b:a 192k) ;;
+  esac
+
+  ffmpeg -i "$input" \
+    -map 0 -map -0:d \
+    -map_chapters 0 \
+    -map_metadata 0 \
+    -c:v libx265 \
+    -pix_fmt yuv420p10le \
+    -preset slower \
+    -crf 23 \
+    -tag:v hvc1 \
+    "${audio[@]}" \
+    -c:s mov_text \
+    -fps_mode passthrough \
+    -movflags +faststart \
+    "$@" \
+    "$destination"
 }
 
 # directory shortcuts
