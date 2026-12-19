@@ -15,6 +15,7 @@
 #   -n  diagnose only, change nothing
 #   -f  send SIGKILL instead of SIGTERM to the background agent only
 #       (may interrupt Bluetooth audio; macOS can relaunch the agent)
+#   --guard observe | --guard force:UID  launchd only (see coreaudio-guard.md)
 #   -a  also restart coreaudiod to reclaim leaked memory (brief audio glitch)
 
 set -uo pipefail
@@ -23,6 +24,14 @@ export LC_ALL=C
 DRY_RUN=0
 RESTART_CA=0
 SIGNAL=TERM
+GUARD=
+if [[ ${1-} == --guard ]]; then
+  [[ $EUID == 0 && $# == 2 && $2 =~ ^(observe|force:[1-9][0-9]*)$ ]] ||
+    { echo "Expected --guard observe or --guard force:UID as root." >&2; exit 2; }
+  GUARD=$2
+  SIGNAL=KILL
+  shift 2
+fi
 while getopts "nfah" opt; do
   case $opt in
     n) DRY_RUN=1 ;;
@@ -38,7 +47,11 @@ SAMPLE_SECS=5
 CPU_THRESHOLD=50   # percent
 LOOP_THRESHOLD=50  # registrations during SAMPLE_SECS
 
-fail() { echo "$*" >&2; exit 1; }
+guard_log() {
+  [[ -z $GUARD ]] || /usr/bin/logger -t local.imac.coreaudio-guard "coreaudio-guard $*"
+}
+
+fail() { echo "$*" >&2; guard_log "$*"; exit 1; }
 
 # Read the CPU and process identity together. Refuse a replacement daemon.
 read_coreaudio() {
@@ -91,7 +104,8 @@ read -r front back owner console _ < <(echo "$before")
 sample() {
   started=$SECONDS
   echo "Sampling Core Audio connections for ${SAMPLE_SECS}s..."
-  /usr/bin/log stream --timeout "${SAMPLE_SECS}s" --style compact \
+  local summary rc
+  summary=$(/usr/bin/log stream --timeout "${SAMPLE_SECS}s" --style compact \
     --predicate "processID == $ca_pid AND subsystem == \"com.apple.bluetooth\" AND category == \"BTAudio\" AND eventMessage BEGINSWITH \"XPC incoming connection from \"" |
     awk -v a="$front" -v b="$back" -v threshold="$LOOP_THRESHOLD" -v seconds="$SAMPLE_SECS" '
       $4 ~ /^coreaudiod\[/ {
@@ -108,7 +122,11 @@ sample() {
         span = sec - first
         if (span < 0) span += 60
         if (n < threshold || changes < 0.9 * (n - 1) || span < 1 || span > seconds + 1) exit 1
-      }'
+      }')
+  rc=$?
+  echo "$summary"
+  guard_log "coreaudiod ${ca_cpu}% CPU. $summary"
+  return "$rc"
 }
 
 # Check the job in the background login. macOS can refuse launchctl kill
@@ -123,6 +141,9 @@ job_info() {
 }
 
 sample || fail "Could not confirm alternating registrations. Nothing changed."
+if [[ -n $GUARD && $GUARD != "force:$owner" ]]; then
+  DRY_RUN=1
+fi
 if [[ $DRY_RUN -eq 0 ]]; then
   if [[ $EUID != 0 && ( $owner != "$EUID" || $RESTART_CA -eq 1 ) ]]; then
     sudo -v || fail "Cannot authorize recovery."
@@ -143,6 +164,7 @@ current=$(snapshot) || fail "Cannot recheck the competing logins."
 read_coreaudio
 busy "$ca_cpu" || fail "Cannot confirm CPU is still high. Nothing changed."
 if [[ $DRY_RUN -eq 1 ]]; then
+  guard_log "Detected loop for background uid $owner. Observation only."
   echo "[dry run] would send SIG$SIGNAL to background audioaccessoryd pid $back (uid $owner)"
   exit 0
 fi
@@ -152,11 +174,26 @@ signal=(/bin/kill "-$SIGNAL" "$back")
 if [[ $owner != "$EUID" ]]; then
   signal=(sudo -n -u "#$owner" "${signal[@]}")
 fi
+if [[ -n $GUARD ]]; then
+  stamp=/var/db/local.imac.coreaudio-guard.last-attempt
+  [[ ! -L $stamp ]] || fail "Unsafe cooldown file."
+  if [[ -e $stamp ]]; then
+    [[ -f $stamp ]] || fail "Invalid cooldown file."
+    last=$(stat -f %m "$stamp") || fail "Cannot read cooldown."
+    now=$(date +%s) || fail "Cannot read clock."
+    if (( now - last < 600 )); then
+      guard_log "Loop detected for uid $owner during cooldown."
+      exit 0
+    fi
+  fi
+  /usr/bin/touch "$stamp" || fail "Cannot record signal attempt."
+fi
 echo "Requesting SIG$SIGNAL for background audioaccessoryd pid $back (uid $owner)..."
 [[ $(stat -f %u /dev/console) == "$console" ]] || fail "Console changed."
 (( SECONDS >= started && SECONDS - started <= SAMPLE_SECS + 5 )) ||
   fail "Sample expired. Nothing changed."
 "${signal[@]}" || fail "Could not terminate the background agent."
+guard_log "Sent SIG$SIGNAL to background audioaccessoryd pid $back (uid $owner)."
 sleep 5
 
 read_coreaudio
@@ -164,8 +201,10 @@ if ps -p "$back" >/dev/null; then
   fail "Background audioaccessoryd pid $back is still present after SIG$SIGNAL."
 fi
 if busy "$ca_cpu"; then
-  fail "Core Audio CPU is still high. No further action taken."
+  fail "Core Audio CPU is still high (${ca_cpu}%). No further action taken."
 fi
+
+guard_log "Background pid $back exited. coreaudiod CPU now ${ca_cpu}%."
 
 if [[ $RESTART_CA -eq 1 ]]; then
   echo "Restarting coreaudiod (brief audio glitch)..."
