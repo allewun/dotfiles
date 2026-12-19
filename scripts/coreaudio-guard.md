@@ -35,12 +35,12 @@ The job never requests a Core Audio restart.
 ```sh
 target=$(id -u ACCOUNT) &&
   sudo launchctl bootout "system/$name" &&
-  sudo plutil -replace ProgramArguments.4 -string "force:$target" "$plist" &&
+  sudo /usr/libexec/PlistBuddy -c "Set :ProgramArguments:4 force:$target" "$plist" &&
   sudo launchctl bootstrap system "$plist"
 ```
 
 To revert, repeat the last three commands using `observe` instead of
-`"force:$target"`. Recheck the UID if accounts change.
+`force:$target`. Recheck the UID if accounts change.
 
 The job reserves ten minutes between attempts using the modification time of
 `/var/db/local.imac.coreaudio-guard.last-attempt`. Diagnostics continue during
