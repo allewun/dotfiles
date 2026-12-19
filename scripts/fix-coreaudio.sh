@@ -8,129 +8,209 @@
 # logging "wait to re-try activation for 3 min". coreaudiod re-enumerates USB
 # audio routes every cycle, burning a full core and leaking memory.
 #
-# Fix: kill the audioaccessoryd stuck in the retry loop. It is launch-on-demand
-# and respawns when an audio accessory actually needs it.
+# Fix: ask the background login's audioaccessoryd to exit once. macOS
+# may relaunch it, in which case the conflict can return.
 #
-# Usage: fix-coreaudio [-n] [-a]
+# Usage: fix-coreaudio [-n] [-f] [-a]
 #   -n  diagnose only, change nothing
+#   -f  send SIGKILL instead of SIGTERM to the background agent only
+#       (may interrupt Bluetooth audio; macOS can relaunch the agent)
+#   --guard observe | --guard force:UID  launchd only (see coreaudio-guard.md)
 #   -a  also restart coreaudiod to reclaim leaked memory (brief audio glitch)
 
 set -uo pipefail
+export LC_ALL=C
 
 DRY_RUN=0
 RESTART_CA=0
-while getopts "nah" opt; do
+SIGNAL=TERM
+GUARD=
+if [[ ${1-} == --guard ]]; then
+  [[ $EUID == 0 && $# == 2 && $2 =~ ^(observe|force:[1-9][0-9]*)$ ]] ||
+    { echo "Expected --guard observe or --guard force:UID as root." >&2; exit 2; }
+  GUARD=$2
+  SIGNAL=KILL
+  shift 2
+fi
+while getopts "nfah" opt; do
   case $opt in
     n) DRY_RUN=1 ;;
+    f) SIGNAL=KILL ;;
     a) RESTART_CA=1 ;;
-    h) sed -n '2,20p' "$0"; exit 0 ;;
-    *) echo "usage: $(basename "$0") [-n] [-a]" >&2; exit 2 ;;
+    h) sed -n '2,/^$/p' "$0"; exit 0 ;;
+    *) echo "usage: $(basename "$0") [-n] [-f] [-a]" >&2; exit 2 ;;
   esac
 done
+(( OPTIND > $# )) || { echo "Unexpected argument." >&2; exit 2; }
 
 SAMPLE_SECS=5
 CPU_THRESHOLD=50   # percent
 LOOP_THRESHOLD=50  # registrations during SAMPLE_SECS
 
-ca_pid=$(pgrep -x coreaudiod | head -1)
-if [[ -z "$ca_pid" ]]; then
-  echo "coreaudiod is not running (unusual, but nothing to fix)."
+guard_log() {
+  [[ -z $GUARD ]] || /usr/bin/logger -t local.imac.coreaudio-guard "coreaudio-guard $*"
+}
+
+fail() { echo "$*" >&2; guard_log "$*"; exit 1; }
+
+# Read the CPU and process identity together. Refuse a replacement daemon.
+read_coreaudio() {
+  local identity rss
+  read -r ca_cpu rss identity < <(ps -p "$ca_pid" -o pcpu=,rss=,lstart=,comm=) ||
+    fail "Cannot read coreaudiod."
+  [[ $identity == *" /usr/sbin/coreaudiod" && $identity == "${ca_start:-$identity}" ]] ||
+    fail "Core Audio changed during recovery."
+  [[ $ca_cpu =~ ^[0-9]+([.][0-9]+)?$ && $rss =~ ^[0-9]+$ ]] || fail "Invalid CPU or RSS."
+  ca_start=$identity
+  echo "coreaudiod (pid $ca_pid): ${ca_cpu}% CPU, $((rss / 1024)) MB RSS"
+}
+
+busy() {
+  awk -v c="$1" -v t="$CPU_THRESHOLD" 'BEGIN { exit !(c + 0 > t) }'
+}
+
+ca_pid=$(pgrep -x coreaudiod)
+[[ $ca_pid =~ ^[0-9]+$ ]] || fail "Cannot identify a single coreaudiod."
+read_coreaudio
+if ! busy "$ca_cpu"; then
+  echo "CPU is at or below ${CPU_THRESHOLD}%. Nothing to do."
   exit 0
 fi
 
-# ps %CPU on macOS is a decaying average; good enough to gate on.
-ca_cpu=$(ps -o %cpu= -p "$ca_pid" | tr -d ' ')
-ca_mem_mb=$(( $(ps -o rss= -p "$ca_pid" | tr -d ' ') / 1024 ))
+# Require one launchd agent at the console and one in another login.
+# Include start times so a respawn or PID reuse invalidates the sample.
+snapshot() {
+  local console
+  console=$(stat -f %u /dev/console) || return 1
+  ps -axww -o pid=,uid=,ppid=,lstart=,comm= |
+    awk -v console="$console" '
+      NF == 9 && $9 == "/System/Library/CoreServices/audioaccessoryd" {
+        count++
+        if ($3 != 1 || $2 < 501) next
+        if ($2 == console) { front = $1; a = $0 }
+        else { back = $1; uid = $2; b = $0 }
+      }
+      END {
+        if (count != 2 || !front || !back) exit 1
+        print front, back, uid, console, a, b
+      }'
+}
 
-echo "coreaudiod (pid $ca_pid): ${ca_cpu}% CPU, ${ca_mem_mb} MB RSS"
+before=$(snapshot) || fail "Cannot verify two competing logins."
+read -r front back owner console _ < <(echo "$before")
 
-if ! awk -v c="$ca_cpu" -v t="$CPU_THRESHOLD" 'BEGIN{exit !(c>t)}'; then
-  echo "CPU is below ${CPU_THRESHOLD}% -- livelock not active. Nothing to do."
-  [[ $ca_mem_mb -gt 300 ]] && echo "Note: RSS is high (${ca_mem_mb} MB), likely leaked from a past episode. Re-run with -a to reclaim."
-  exit 0
+# Successful registrations may never reach the log store. Watch the receiver
+# live. Allow occasional repeats, but reject a burst shorter than a second.
+sample() {
+  started=$SECONDS
+  echo "Sampling Core Audio connections for ${SAMPLE_SECS}s..."
+  local summary rc
+  summary=$(/usr/bin/log stream --timeout "${SAMPLE_SECS}s" --style compact \
+    --predicate "processID == $ca_pid AND subsystem == \"com.apple.bluetooth\" AND category == \"BTAudio\" AND eventMessage BEGINSWITH \"XPC incoming connection from \"" |
+    awk -v a="$front" -v b="$back" -v threshold="$LOOP_THRESHOLD" -v seconds="$SAMPLE_SECS" '
+      $4 ~ /^coreaudiod\[/ {
+        if ($NF != a && $NF != b) exit 1
+        if ($2 !~ /^[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]+$/) exit 1
+        sec = substr($2, 7) + 0
+        if (!n) first = sec
+        if (n && last != $NF) changes++
+        last = $NF
+        n++
+      }
+      END {
+        printf "  %d connections, %d switches between senders\n", n, changes
+        span = sec - first
+        if (span < 0) span += 60
+        if (n < threshold || changes < 0.9 * (n - 1) || span < 1 || span > seconds + 1) exit 1
+      }')
+  rc=$?
+  echo "$summary"
+  guard_log "coreaudiod ${ca_cpu}% CPU. $summary"
+  return "$rc"
+}
+
+# Check the job in the background login. macOS can refuse launchctl kill
+# for this service, so signal only the verified process.
+job="gui/$owner/com.apple.BTServer.cloudpairing"
+job_info() {
+  if [[ $owner == "$EUID" || $EUID == 0 ]]; then
+    /bin/launchctl print "$job"
+  else
+    sudo -n /bin/launchctl print "$job"
+  fi
+}
+
+sample || fail "Could not confirm alternating registrations. Nothing changed."
+if [[ -n $GUARD && $GUARD != "force:$owner" ]]; then
+  DRY_RUN=1
+fi
+if [[ $DRY_RUN -eq 0 ]]; then
+  if [[ $EUID != 0 && ( $owner != "$EUID" || $RESTART_CA -eq 1 ) ]]; then
+    sudo -v || fail "Cannot authorize recovery."
+  fi
+  # A password prompt may have outlasted the fault.
+  if (( SECONDS - started >= SAMPLE_SECS + 5 )); then
+    sample || fail "The loop could not be confirmed again."
+  fi
+  job_info | awk -v pid="$back" '
+    $1 == "pid" && $2 == "=" { found = $3 }
+    $1 == "program" && $2 == "=" { program = $3 }
+    END { exit !(found == pid && program == "/System/Library/CoreServices/audioaccessoryd") }
+  ' || fail "Cannot verify the background launchd job."
 fi
 
-echo "Sampling audioaccessoryd for ${SAMPLE_SECS}s to confirm the livelock..."
-log_out=$(/usr/bin/log show --last "${SAMPLE_SECS}s" \
-  --predicate 'process == "audioaccessoryd"' --style compact 2>/dev/null)
-
-regs=$(grep -c 'Registration to coreaudiod succeeded' <<<"$log_out")
-echo "  re-registrations in ${SAMPLE_SECS}s: $regs"
-
-if [[ "$regs" -lt "$LOOP_THRESHOLD" ]]; then
-  cat <<EOF
-
-coreaudiod is busy but NOT in the audioaccessoryd livelock (only $regs
-re-registrations). Something else is driving it. Investigate with:
-
-  sudo sample $ca_pid 5
-  /usr/bin/log show --last 1m --predicate 'process == "coreaudiod"' --style compact
-
-Not killing anything.
-EOF
-  exit 1
-fi
-
-# Identify the offender: the audioaccessoryd emitting the most loop lines.
-culprit=$(grep -o 'audioaccessoryd\[[0-9]*' <<<"$log_out" \
-          | grep -o '[0-9]*' | sort | uniq -c | sort -rn | head -1 | awk '{print $2}')
-
-if [[ -z "$culprit" ]]; then
-  echo "Could not identify the looping audioaccessoryd pid. Aborting." >&2
-  exit 1
-fi
-
-owner=$(ps -o user= -p "$culprit" | tr -d ' ')
-echo "  culprit: audioaccessoryd pid $culprit (user: $owner)"
-
-# Report the contending sessions -- the real root cause.
-others=$(pgrep -x audioaccessoryd | grep -v "^${culprit}$" | tr '\n' ' ')
-[[ -n "${others// }" ]] && echo "  other audioaccessoryd instances: ${others% }"
-
+current=$(snapshot) || fail "Cannot recheck the competing logins."
+[[ "$current" == "$before" ]] || fail "Session or process changed. Nothing changed."
+read_coreaudio
+busy "$ca_cpu" || fail "Cannot confirm CPU is still high. Nothing changed."
 if [[ $DRY_RUN -eq 1 ]]; then
-  echo
-  echo "[dry run] would kill $culprit"
+  guard_log "Detected loop for background uid $owner. Observation only."
+  echo "[dry run] would send SIG$SIGNAL to background audioaccessoryd pid $back (uid $owner)"
   exit 0
 fi
 
-echo "Killing audioaccessoryd pid $culprit..."
-if [[ "$owner" == "$(id -un)" ]]; then
-  kill "$culprit"
-else
-  echo "  (owned by $owner, needs sudo)"
-  sudo kill "$culprit"
+# Limit the signal to the background account even if the PID is recycled.
+signal=(/bin/kill "-$SIGNAL" "$back")
+if [[ $owner != "$EUID" ]]; then
+  signal=(sudo -n -u "#$owner" "${signal[@]}")
 fi
-
+if [[ -n $GUARD ]]; then
+  stamp=/var/db/local.imac.coreaudio-guard.last-attempt
+  [[ ! -L $stamp ]] || fail "Unsafe cooldown file."
+  if [[ -e $stamp ]]; then
+    [[ -f $stamp ]] || fail "Invalid cooldown file."
+    last=$(stat -f %m "$stamp") || fail "Cannot read cooldown."
+    now=$(date +%s) || fail "Cannot read clock."
+    if (( now - last < 600 )); then
+      guard_log "Loop detected for uid $owner during cooldown."
+      exit 0
+    fi
+  fi
+  /usr/bin/touch "$stamp" || fail "Cannot record signal attempt."
+fi
+echo "Requesting SIG$SIGNAL for background audioaccessoryd pid $back (uid $owner)..."
+[[ $(stat -f %u /dev/console) == "$console" ]] || fail "Console changed."
+(( SECONDS >= started && SECONDS - started <= SAMPLE_SECS + 5 )) ||
+  fail "Sample expired. Nothing changed."
+"${signal[@]}" || fail "Could not terminate the background agent."
+guard_log "Sent SIG$SIGNAL to background audioaccessoryd pid $back (uid $owner)."
 sleep 5
 
-new_cpu=$(ps -o %cpu= -p "$ca_pid" 2>/dev/null | tr -d ' ')
-if [[ -z "$new_cpu" ]]; then
-  echo "coreaudiod exited and is respawning; audio should settle shortly."
-  exit 0
+read_coreaudio
+if ps -p "$back" >/dev/null; then
+  fail "Background audioaccessoryd pid $back is still present after SIG$SIGNAL."
+fi
+if busy "$ca_cpu"; then
+  fail "Core Audio CPU is still high (${ca_cpu}%). No further action taken."
 fi
 
-echo "coreaudiod now: ${new_cpu}% CPU"
-
-if awk -v c="$new_cpu" -v t="$CPU_THRESHOLD" 'BEGIN{exit !(c>t)}'; then
-  cat <<EOF
-
-Still high. The other session's audioaccessoryd is probably now looping.
-Durable fix is to log out the extra console session:
-
-$(who | grep console | sed 's/^/  /')
-
-Or re-run this script to kill the new offender.
-EOF
-  exit 1
-fi
-
-echo "Fixed."
+guard_log "Background pid $back exited. coreaudiod CPU now ${ca_cpu}%."
 
 if [[ $RESTART_CA -eq 1 ]]; then
-  mb=$(( $(ps -o rss= -p "$ca_pid" | tr -d ' ') / 1024 ))
-  echo "Restarting coreaudiod to reclaim ${mb} MB (brief audio glitch)..."
-  sudo killall coreaudiod
+  echo "Restarting coreaudiod (brief audio glitch)..."
+  sudo -n /bin/kill -TERM "$ca_pid" || exit 1
   sleep 3
-  np=$(pgrep -x coreaudiod | head -1)
-  echo "coreaudiod respawned as pid ${np:-?}, $(( $(ps -o rss= -p "$np" | tr -d ' ') / 1024 )) MB RSS"
+  np=$(pgrep -x coreaudiod) || fail "Core Audio has not returned."
+  [[ $np =~ ^[0-9]+$ && $np != "$ca_pid" ]] || fail "Core Audio did not restart."
+  echo "coreaudiod respawned as pid $np"
 fi
